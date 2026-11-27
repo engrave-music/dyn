@@ -37,20 +37,23 @@ jobs:
     env:
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      REPO_CACHE: ${{ runner.temp }}/bazel-repo
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Bazelisk
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL -o /usr/local/bin/bazelisk \
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/bazelisk" \
             https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
-          chmod +x /usr/local/bin/bazelisk
+          chmod +x "$HOME/.local/bin/bazelisk"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Restore Bazel repository cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/bazel-repo
+          path: ${{ env.REPO_CACHE }}
           key: bazel-repo-${{ matrix.runner }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', '.bazelrc') }}
           restore-keys: bazel-repo-${{ matrix.runner }}-
 
@@ -60,4 +63,4 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             export ASAN_OPTIONS="halt_on_error=1"
           fi
-          bazelisk test --repository_cache="$HOME/.cache/bazel-repo" --config=${{ matrix.config }} //...
+          bazelisk test --repository_cache="$REPO_CACHE" --config=${{ matrix.config }} //...
