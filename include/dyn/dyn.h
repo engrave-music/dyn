@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -57,9 +58,25 @@ struct FlattenLists<First, Second, Rest...> {
 
 // Keep small trivially-copyable values in registers; forward non-trivial value parameters
 // as rvalue references across the thunk boundary to avoid an extra move construction.
+// Specialize for reference types so incomplete forward-declared `T &` / `T &&` parameters
+// never trigger `sizeof(T)` or `std::is_trivially_copyable_v<T>`.
 template <class T>
-using ForwardParam = std::conditional_t<std::is_reference_v<T>, T,
-                                        std::conditional_t<std::is_trivially_copyable_v<T> && (sizeof(T) <= 2 * sizeof(void *)), T, T &&>>;
+struct ForwardParamImpl {
+    using Type = std::conditional_t<std::is_trivially_copyable_v<T> && (sizeof(T) <= 2 * sizeof(void *)), T, T &&>;
+};
+
+template <class T>
+struct ForwardParamImpl<T &> {
+    using Type = T &;
+};
+
+template <class T>
+struct ForwardParamImpl<T &&> {
+    using Type = T &&;
+};
+
+template <class T>
+using ForwardParam = typename ForwardParamImpl<T>::Type;
 
 #if defined(__cpp_lib_reference_from_temporary)
 template <class RefT, class FromT>
@@ -114,7 +131,7 @@ struct SignatureTraits;
         template <class Tag, class T>                                                                                            \
         struct ThunkHolder {                                                                                                     \
             static R call(ErasedPtr self, ForwardParam<Args>... args) NOEX_TOKENS {                                              \
-                auto *typed = static_cast<std::conditional_t<kIsConst, const T *, T *>>(self);                                   \
+                auto *typed = std::launder(static_cast<std::conditional_t<kIsConst, const T *, T *>>(self));                     \
                 if constexpr (std::is_void_v<R>) {                                                                               \
                     static_cast<void>(Tag::invoke(static_cast<ApplySelf<T>>(*typed), static_cast<ForwardParam<Args>>(args)...)); \
                 } else {                                                                                                         \
@@ -287,6 +304,29 @@ private:
     const typename TraitT::VTable *vtable_;
 };
 
+// Non-copyable, non-movable rvalue borrow returned by Box::operator*() && and
+// SmallBox::operator*() && so `(*std::move(box))()` dispatches `&&` methods cleanly
+// without allowing conversion into a dangling Ref/Mut handle.
+template <class TraitT, bool IsMut>
+class RValueBorrow : public MixinChain<RValueBorrow<TraitT, IsMut>, IsMut, /*AllowRValue=*/true, 0, typename TraitT::DynEntries> {
+    using DataPtr = std::conditional_t<IsMut, void *, const void *>;
+
+public:
+    constexpr RValueBorrow(DataPtr data, const typename TraitT::VTable *vtable) noexcept : data_(data), vtable_(vtable) {}
+
+    RValueBorrow(const RValueBorrow &) = delete;
+    RValueBorrow &operator=(const RValueBorrow &) = delete;
+    RValueBorrow(RValueBorrow &&) = delete;
+    RValueBorrow &operator=(RValueBorrow &&) = delete;
+    ~RValueBorrow() = default;
+
+private:
+    friend struct Access;
+
+    DataPtr data_;
+    const typename TraitT::VTable *vtable_;
+};
+
 template <class View>
 struct ArrowProxy {
     View view;
@@ -294,23 +334,26 @@ struct ArrowProxy {
     constexpr View *operator->() noexcept { return &view; }
 };
 
-template <class T, class TraitT>
-inline constexpr bool kIsHandleFor = false;
+template <class T>
+inline constexpr bool kIsDynHandle = false;
 
 template <class TraitT>
-inline constexpr bool kIsHandleFor<Ref<TraitT>, TraitT> = true;
+inline constexpr bool kIsDynHandle<Ref<TraitT>> = true;
 
 template <class TraitT>
-inline constexpr bool kIsHandleFor<Mut<TraitT>, TraitT> = true;
+inline constexpr bool kIsDynHandle<Mut<TraitT>> = true;
 
 template <class TraitT>
-inline constexpr bool kIsHandleFor<Box<TraitT>, TraitT> = true;
+inline constexpr bool kIsDynHandle<Box<TraitT>> = true;
 
 template <class TraitT, std::size_t Cap, std::size_t Align>
-inline constexpr bool kIsHandleFor<SmallBox<TraitT, Cap, Align>, TraitT> = true;
+inline constexpr bool kIsDynHandle<SmallBox<TraitT, Cap, Align>> = true;
 
 template <class TraitT, bool IsMut>
-inline constexpr bool kIsHandleFor<LValueBorrow<TraitT, IsMut>, TraitT> = true;
+inline constexpr bool kIsDynHandle<LValueBorrow<TraitT, IsMut>> = true;
+
+template <class TraitT, bool IsMut>
+inline constexpr bool kIsDynHandle<RValueBorrow<TraitT, IsMut>> = true;
 
 template <class T, class EntryList>
 inline constexpr bool kSatisfiesEntries = false;
@@ -584,7 +627,7 @@ struct Trait {
 };
 
 template <class T, class TraitT>
-concept Impl = (!std::is_reference_v<T>) && (!std::is_const_v<T>) && (!std::is_volatile_v<T>) &&
+concept Impl = (!std::is_reference_v<T>) && (!std::is_const_v<T>) && (!std::is_volatile_v<T>) && (!detail::kIsDynHandle<T>) &&
                detail::kSatisfiesEntries<T, typename TraitT::DynEntries>;
 
 template <class Sig>
@@ -610,11 +653,11 @@ public:
     ~Ref() = default;
 
     template <class T>
-        requires(!detail::kIsHandleFor<std::remove_cvref_t<T>, TraitT>) && Impl<std::remove_cvref_t<T>, TraitT>
+        requires(!detail::kIsDynHandle<std::remove_cvref_t<T>>) && Impl<std::remove_cvref_t<T>, TraitT>
     constexpr Ref(const T &obj) noexcept : data_(std::addressof(obj)), vtable_(&detail::kVTable<TraitT, std::remove_cvref_t<T>>) {}
 
     template <class T>
-        requires(!detail::kIsHandleFor<std::remove_cvref_t<T>, TraitT>) && Impl<std::remove_cvref_t<T>, TraitT>
+        requires(!detail::kIsDynHandle<std::remove_cvref_t<T>>) && Impl<std::remove_cvref_t<T>, TraitT>
     Ref(const T &&) = delete;
 
 private:
@@ -640,11 +683,11 @@ public:
     ~Mut() = default;
 
     template <class T>
-        requires(!std::is_const_v<T>) && (!detail::kIsHandleFor<std::remove_cvref_t<T>, TraitT>) && Impl<T, TraitT>
+        requires(!std::is_const_v<T>) && (!detail::kIsDynHandle<std::remove_cvref_t<T>>) && Impl<T, TraitT>
     constexpr Mut(T &obj) noexcept : data_(std::addressof(obj)), vtable_(&detail::kVTable<TraitT, T>) {}
 
     template <class T>
-        requires(!detail::kIsHandleFor<std::remove_cvref_t<T>, TraitT>) && Impl<std::remove_cvref_t<T>, TraitT>
+        requires(!detail::kIsDynHandle<std::remove_cvref_t<T>>) && Impl<std::remove_cvref_t<T>, TraitT>
     Mut(const T &&) = delete;
 
     [[nodiscard]] constexpr Ref<TraitT> as_ref() const noexcept { return detail::Access::make_ref<TraitT>(data_, vtable_); }
@@ -677,9 +720,14 @@ public:
 
     Box &operator=(Box &&other) noexcept {
         if (this != &other) {
-            reset();
-            data_ = std::exchange(other.data_, nullptr);
-            vtable_ = std::exchange(other.vtable_, nullptr);
+            // Extract other's state before destroying *this: other may be owned inside *this.
+            auto *next_data = std::exchange(other.data_, nullptr);
+            auto *next_vtable = std::exchange(other.vtable_, nullptr);
+            auto *old_data = std::exchange(data_, next_data);
+            auto *old_vtable = std::exchange(vtable_, next_vtable);
+            if (old_data != nullptr) {
+                old_vtable->destroy(old_data);
+            }
         }
         return *this;
     }
@@ -708,7 +756,7 @@ public:
     }
 
     template <class U>
-        requires(!detail::kIsHandleFor<std::remove_cvref_t<U>, TraitT>) && Impl<std::decay_t<U>, TraitT> &&
+        requires(!detail::kIsDynHandle<std::remove_cvref_t<U>>) && Impl<std::decay_t<U>, TraitT> &&
                 std::constructible_from<std::decay_t<U>, U>
     [[nodiscard]] static Box from(U &&value) {
         return make<std::decay_t<U>>(static_cast<U &&>(value));
@@ -735,25 +783,49 @@ public:
 
     [[nodiscard]] friend constexpr bool operator==(const Box &b, std::nullptr_t) noexcept { return b.data_ == nullptr; }
 
-    [[nodiscard]] Ref<TraitT> as_ref() const noexcept { return detail::Access::make_ref<TraitT>(data_, &vtable_->methods); }
+    [[nodiscard]] Ref<TraitT> as_ref() const & noexcept {
+        assert(has_value());
+        return detail::Access::make_ref<TraitT>(data_, &vtable_->methods);
+    }
 
-    [[nodiscard]] Mut<TraitT> as_mut() noexcept { return detail::Access::make_mut<TraitT>(data_, &vtable_->methods); }
+    Ref<TraitT> as_ref() const && = delete;
 
-    [[nodiscard]] detail::ArrowProxy<Ref<TraitT>> operator->() const noexcept { return {as_ref()}; }
+    [[nodiscard]] Mut<TraitT> as_mut() & noexcept {
+        assert(has_value());
+        return detail::Access::make_mut<TraitT>(data_, &vtable_->methods);
+    }
 
-    [[nodiscard]] detail::ArrowProxy<Mut<TraitT>> operator->() noexcept { return {as_mut()}; }
+    Mut<TraitT> as_mut() && = delete;
+
+    [[nodiscard]] detail::ArrowProxy<Ref<TraitT>> operator->() const noexcept {
+        assert(has_value());
+        return {detail::Access::make_ref<TraitT>(data_, &vtable_->methods)};
+    }
+
+    [[nodiscard]] detail::ArrowProxy<Mut<TraitT>> operator->() noexcept {
+        assert(has_value());
+        return {detail::Access::make_mut<TraitT>(data_, &vtable_->methods)};
+    }
 
     [[nodiscard]] detail::LValueBorrow<TraitT, false> operator*() const & noexcept {
+        assert(has_value());
         return detail::LValueBorrow<TraitT, false>(data_, &vtable_->methods);
     }
 
     [[nodiscard]] detail::LValueBorrow<TraitT, true> operator*() & noexcept {
+        assert(has_value());
         return detail::LValueBorrow<TraitT, true>(data_, &vtable_->methods);
     }
 
-    [[nodiscard]] Ref<TraitT> operator*() const && noexcept { return as_ref(); }
+    [[nodiscard]] detail::RValueBorrow<TraitT, false> operator*() const && noexcept {
+        assert(has_value());
+        return detail::RValueBorrow<TraitT, false>(data_, &vtable_->methods);
+    }
 
-    [[nodiscard]] Mut<TraitT> operator*() && noexcept { return as_mut(); }
+    [[nodiscard]] detail::RValueBorrow<TraitT, true> operator*() && noexcept {
+        assert(has_value());
+        return detail::RValueBorrow<TraitT, true>(data_, &vtable_->methods);
+    }
 
 private:
     void *data_ = nullptr;
@@ -767,8 +839,7 @@ template <class TraitT, class T, class... Args>
 }
 
 template <class TraitT, class U>
-    requires(!detail::kIsHandleFor<std::remove_cvref_t<U>, TraitT>) && Impl<std::decay_t<U>, TraitT> &&
-            std::constructible_from<std::decay_t<U>, U>
+    requires(!detail::kIsDynHandle<std::remove_cvref_t<U>>) && Impl<std::decay_t<U>, TraitT> && std::constructible_from<std::decay_t<U>, U>
 [[nodiscard]] Box<TraitT> make_box(U &&value) {
     return Box<TraitT>::from(static_cast<U &&>(value));
 }
@@ -805,10 +876,12 @@ public:
 
     SmallBox &operator=(SmallBox &&other) noexcept {
         if (this != &other) {
+            // Move other into a local temporary before destroying *this: other may live inside *this.
+            SmallBox tmp(std::move(other));
             reset();
-            if (other.vtable_ != nullptr) {
-                auto *vt = std::exchange(other.vtable_, nullptr);
-                vt->relocate(storage_, other.storage_);
+            if (tmp.vtable_ != nullptr) {
+                auto *vt = std::exchange(tmp.vtable_, nullptr);
+                vt->relocate(storage_, tmp.storage_);
                 vtable_ = vt;
             }
         }
@@ -851,7 +924,7 @@ public:
     }
 
     template <class U>
-        requires(!detail::kIsHandleFor<std::remove_cvref_t<U>, TraitT>) && Impl<std::decay_t<U>, TraitT> &&
+        requires(!detail::kIsDynHandle<std::remove_cvref_t<U>>) && Impl<std::decay_t<U>, TraitT> &&
                 std::constructible_from<std::decay_t<U>, U>
     [[nodiscard]] static SmallBox from(U &&value) noexcept(kFitsInline<std::decay_t<U>> &&
                                                            std::is_nothrow_constructible_v<std::decay_t<U>, U>) {
@@ -895,25 +968,49 @@ public:
 
     [[nodiscard]] bool is_inline() const noexcept { return vtable_ != nullptr && vtable_->is_inline; }
 
-    [[nodiscard]] Ref<TraitT> as_ref() const noexcept { return detail::Access::make_ref<TraitT>(data_ptr(), &vtable_->methods); }
+    [[nodiscard]] Ref<TraitT> as_ref() const & noexcept {
+        assert(has_value());
+        return detail::Access::make_ref<TraitT>(data_ptr(), &vtable_->methods);
+    }
 
-    [[nodiscard]] Mut<TraitT> as_mut() noexcept { return detail::Access::make_mut<TraitT>(data_ptr(), &vtable_->methods); }
+    Ref<TraitT> as_ref() const && = delete;
 
-    [[nodiscard]] detail::ArrowProxy<Ref<TraitT>> operator->() const noexcept { return {as_ref()}; }
+    [[nodiscard]] Mut<TraitT> as_mut() & noexcept {
+        assert(has_value());
+        return detail::Access::make_mut<TraitT>(data_ptr(), &vtable_->methods);
+    }
 
-    [[nodiscard]] detail::ArrowProxy<Mut<TraitT>> operator->() noexcept { return {as_mut()}; }
+    Mut<TraitT> as_mut() && = delete;
+
+    [[nodiscard]] detail::ArrowProxy<Ref<TraitT>> operator->() const noexcept {
+        assert(has_value());
+        return {detail::Access::make_ref<TraitT>(data_ptr(), &vtable_->methods)};
+    }
+
+    [[nodiscard]] detail::ArrowProxy<Mut<TraitT>> operator->() noexcept {
+        assert(has_value());
+        return {detail::Access::make_mut<TraitT>(data_ptr(), &vtable_->methods)};
+    }
 
     [[nodiscard]] detail::LValueBorrow<TraitT, false> operator*() const & noexcept {
+        assert(has_value());
         return detail::LValueBorrow<TraitT, false>(data_ptr(), &vtable_->methods);
     }
 
     [[nodiscard]] detail::LValueBorrow<TraitT, true> operator*() & noexcept {
+        assert(has_value());
         return detail::LValueBorrow<TraitT, true>(data_ptr(), &vtable_->methods);
     }
 
-    [[nodiscard]] Ref<TraitT> operator*() const && noexcept { return as_ref(); }
+    [[nodiscard]] detail::RValueBorrow<TraitT, false> operator*() const && noexcept {
+        assert(has_value());
+        return detail::RValueBorrow<TraitT, false>(data_ptr(), &vtable_->methods);
+    }
 
-    [[nodiscard]] Mut<TraitT> operator*() && noexcept { return as_mut(); }
+    [[nodiscard]] detail::RValueBorrow<TraitT, true> operator*() && noexcept {
+        assert(has_value());
+        return detail::RValueBorrow<TraitT, true>(data_ptr(), &vtable_->methods);
+    }
 
 private:
     [[nodiscard]] const void *data_ptr() const noexcept {
@@ -937,8 +1034,7 @@ make_small_box(Args &&...args) noexcept(SmallBox<TraitT, Capacity, Align>::templ
 }
 
 template <class TraitT, std::size_t Capacity = 2 * sizeof(void *), std::size_t Align = alignof(void *), class U>
-    requires(!detail::kIsHandleFor<std::remove_cvref_t<U>, TraitT>) && Impl<std::decay_t<U>, TraitT> &&
-            std::constructible_from<std::decay_t<U>, U>
+    requires(!detail::kIsDynHandle<std::remove_cvref_t<U>>) && Impl<std::decay_t<U>, TraitT> && std::constructible_from<std::decay_t<U>, U>
 [[nodiscard]] SmallBox<TraitT, Capacity, Align>
 make_small_box(U &&value) noexcept(SmallBox<TraitT, Capacity, Align>::template kFitsInline<std::decay_t<U>> &&
                                    std::is_nothrow_constructible_v<std::decay_t<U>, U>) {

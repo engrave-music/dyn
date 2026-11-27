@@ -10,7 +10,13 @@ Lean, header-only C++23 fat-pointer trait objects inspired by Rust's `dyn Trait`
   - `dyn::SmallBox<Trait, Capacity, Align>`: inline small-buffer owning handle with automatic heap fallback when `sizeof(T) > Capacity`, `alignof(T) > Align`, or `!std::is_nothrow_move_constructible_v<T>`. Move construction and move assignment are unconditionally `noexcept`.
 - **Qualifier & `noexcept` fidelity**: Supports `const`, mutable `&`, unqualified, `&&`, `const &&`, and `noexcept` method signatures, overloaded methods per tag, and strict `dyn::Impl<T, Trait>` concept verification.
 - **Portable ABI**: Linear single-inheritance mixin chains and static member function thunks (`&ThunkHolder::call`) with zero `[[no_unique_address]]` layout traps and zero lambdas in `constexpr` vtables.
-- **Minimal dependencies & `-fno-exceptions`-safe**: Depends only on core standard headers (`<concepts>`, `<cstddef>`, `<memory>`, `<new>`, `<type_traits>`, `<utility>`). Throws no exceptions.
+- **Minimal dependencies & `-fno-exceptions`-safe**: Depends only on core standard headers (`<cassert>`, `<concepts>`, `<cstddef>`, `<memory>`, `<new>`, `<type_traits>`, `<utility>`). Throws no exceptions.
+
+## Semantics & Lifetime Rules
+
+- **Non-temporary borrow rule**: `dyn::Ref<Trait>` and `dyn::Mut<Trait>` are non-owning borrows. Construction from rvalue temporaries (`const T&&`) is deleted, and `Box`/`SmallBox` `as_ref()` / `as_mut()` are lvalue-ref-qualified (deleted on rvalues) while `operator*() &&` returns a non-copyable, non-movable `RValueBorrow` proxy so borrows cannot outlive a temporary owner.
+- **Post-call state of `FnOnce` / `&&` methods**: Invoking an `&&`-qualified method (such as `(*std::move(w))()`) forwards the stored value as an rvalue to the concrete implementation and leaves it alive in its moved-from state until `.reset()` or destruction; it does not empty the `Box` or `SmallBox`.
+- **Non-empty dereference precondition**: Calling `operator*`, `operator->`, `as_ref()`, or `as_mut()` on an empty `Box` or `SmallBox` violates its precondition (`assert(has_value())` in debug builds).
 
 ## Usage
 
@@ -44,7 +50,7 @@ Waiter w = Waiter::from([p = std::make_unique<int>(42)]() mutable noexcept {
 
 ## Building and Testing (Bazel)
 
-Requires Bazel 9 (`9.3.2`) and a C++23 toolchain (configured via `xclang` for `x86_64-pc-windows-msvc` + `libc++` and `x86_64-unknown-linux-gnu`):
+Requires Bazel 9 (`9.3.2`) and C++23. Verified with `xclang` 23.1.5.2 (Clang 23 + `libc++`) on `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` (other compilers such as GCC and `cl.exe` are currently untested):
 
 ```sh
 bazel test --config=release //...

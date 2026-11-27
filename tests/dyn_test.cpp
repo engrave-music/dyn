@@ -216,6 +216,74 @@ struct CustomDeleter {
 
 static_assert(!std::is_constructible_v<dyn::Box<ReadOnlyTrait>, std::unique_ptr<GoodCounter, CustomDeleter>>);
 
+// Cross-trait handle binding must be rejected across all handles and factories
+static_assert(!dyn::Impl<dyn::Ref<ReadWriteTrait>, ReadOnlyTrait>);
+static_assert(!dyn::Impl<dyn::Mut<ReadWriteTrait>, ReadOnlyTrait>);
+static_assert(!dyn::Impl<dyn::Box<ReadWriteTrait>, ReadOnlyTrait>);
+static_assert(!dyn::Impl<dyn::SmallBox<ReadWriteTrait>, ReadOnlyTrait>);
+
+static_assert(!std::is_constructible_v<dyn::Ref<ReadOnlyTrait>, dyn::Mut<ReadWriteTrait> &>);
+static_assert(!std::is_constructible_v<dyn::Mut<ReadOnlyTrait>, dyn::Mut<ReadWriteTrait> &>);
+static_assert(!std::is_constructible_v<dyn::Ref<ReadOnlyTrait>, dyn::Box<ReadWriteTrait> &>);
+static_assert(!std::is_constructible_v<dyn::Mut<ReadOnlyTrait>, dyn::Box<ReadWriteTrait> &>);
+static_assert(!std::is_constructible_v<dyn::Ref<ReadOnlyTrait>, dyn::SmallBox<ReadWriteTrait> &>);
+static_assert(!std::is_constructible_v<dyn::Mut<ReadOnlyTrait>, dyn::SmallBox<ReadWriteTrait> &>);
+
+template <class TargetTrait, class Arg>
+concept CanBoxFrom = requires(Arg &&a) { dyn::Box<TargetTrait>::from(std::forward<Arg>(a)); };
+template <class TargetTrait, class Arg>
+concept CanSmallBoxFrom = requires(Arg &&a) { dyn::SmallBox<TargetTrait>::from(std::forward<Arg>(a)); };
+template <class TargetTrait, class BoxT>
+concept CanRefFromDeref = requires(BoxT &&b) { dyn::Ref<TargetTrait>(*std::forward<BoxT>(b)); };
+
+static_assert(!CanBoxFrom<ReadOnlyTrait, dyn::Mut<ReadWriteTrait> &>);
+static_assert(!CanBoxFrom<ReadOnlyTrait, dyn::Ref<ReadWriteTrait> &>);
+static_assert(!CanSmallBoxFrom<ReadOnlyTrait, dyn::Mut<ReadWriteTrait> &>);
+static_assert(!CanSmallBoxFrom<ReadOnlyTrait, dyn::Ref<ReadWriteTrait> &>);
+static_assert(!CanRefFromDeref<ReadOnlyTrait, dyn::Box<ReadWriteTrait> &>);
+static_assert(!CanRefFromDeref<ReadOnlyTrait, dyn::Box<ReadWriteTrait> &&>);
+
+// Temporary-owner borrow guards (rvalue as_ref/as_mut deleted; operator*() && returns non-movable RValueBorrow)
+template <class T>
+concept CanAsRef = requires(T &&t) { std::forward<T>(t).as_ref(); };
+template <class T>
+concept CanAsMut = requires(T &&t) { std::forward<T>(t).as_mut(); };
+
+static_assert(CanAsRef<const dyn::Box<ReadOnlyTrait> &>);
+static_assert(!CanAsRef<dyn::Box<ReadOnlyTrait> &&>);
+static_assert(!CanAsRef<const dyn::Box<ReadOnlyTrait> &&>);
+static_assert(CanAsMut<dyn::Box<ReadWriteTrait> &>);
+static_assert(!CanAsMut<dyn::Box<ReadWriteTrait> &&>);
+
+static_assert(CanAsRef<const dyn::SmallBox<ReadOnlyTrait> &>);
+static_assert(!CanAsRef<dyn::SmallBox<ReadOnlyTrait> &&>);
+static_assert(!CanAsRef<const dyn::SmallBox<ReadOnlyTrait> &&>);
+static_assert(CanAsMut<dyn::SmallBox<ReadWriteTrait> &>);
+static_assert(!CanAsMut<dyn::SmallBox<ReadWriteTrait> &&>);
+
+using BoxRValDeref = decltype(*std::declval<dyn::Box<ReadWriteTrait> &&>());
+using SmallBoxRValDeref = decltype(*std::declval<dyn::SmallBox<ReadWriteTrait> &&>());
+static_assert(!std::is_copy_constructible_v<BoxRValDeref>);
+static_assert(!std::is_move_constructible_v<BoxRValDeref>);
+static_assert(!std::is_convertible_v<BoxRValDeref, dyn::Ref<ReadWriteTrait>>);
+static_assert(!std::is_convertible_v<BoxRValDeref, dyn::Mut<ReadWriteTrait>>);
+static_assert(!std::is_copy_constructible_v<SmallBoxRValDeref>);
+static_assert(!std::is_move_constructible_v<SmallBoxRValDeref>);
+static_assert(!std::is_convertible_v<SmallBoxRValDeref, dyn::Ref<ReadWriteTrait>>);
+static_assert(!std::is_convertible_v<SmallBoxRValDeref, dyn::Mut<ReadWriteTrait>>);
+
+// Forward-declared incomplete reference parameters must not evaluate sizeof(T)
+struct IncompleteOpaque;
+DYN_METHOD(AcceptOpaque, accept_opaque);
+using OpaqueRefTrait = dyn::Trait<AcceptOpaque<int(IncompleteOpaque &) const>, dyn::Call<void(IncompleteOpaque &&) const>>;
+using OpaqueFn = dyn::Fn<void(IncompleteOpaque &)>;
+static_assert(sizeof(dyn::Ref<OpaqueRefTrait>) == 2 * sizeof(void *));
+static_assert(sizeof(dyn::Ref<OpaqueFn>) == 2 * sizeof(void *));
+
+struct DefinedLater;
+using LaterFn = dyn::Fn<int(DefinedLater &)>;
+static_assert(sizeof(dyn::Ref<LaterFn>) == 2 * sizeof(void *));
+
 // --- Helper Types for Runtime Tests ---
 
 struct LifecycleStats {
@@ -838,6 +906,128 @@ DYN_TEST(ConsumerSmoke, AudioEncoderAndUniqueEncoder) {
     UniqueEncoder factory_null = std::unique_ptr<StubEncoder>{};
     AudioEncoder empty_enc = std::move(factory_null).take();
     DYN_CHECK_FALSE(static_cast<bool>(empty_enc));
+}
+
+struct DefinedLater {
+    int value = 0;
+};
+
+DYN_TEST(Traits, IncompleteReferenceParameter) {
+    auto fn = [](DefinedLater &d) { return d.value + 10; };
+    dyn::Ref<LaterFn> ref(fn);
+    DefinedLater item{32};
+    DYN_CHECK_EQ(ref(item), 42);
+}
+
+DYN_METHOD(NestedPtr, nested_ptr);
+
+DYN_TEST(Lifecycle, NestedMoveAssignNoUseAfterFree) {
+    LifecycleStats stats;
+
+    // 1. Box: head = std::move(child_owned_inside_head)
+    {
+        struct BoxNode {
+            LifecycleStats *s;
+            int id;
+            dyn::Box<ReadWriteTrait> nested;
+
+            BoxNode(LifecycleStats *st, int v, dyn::Box<ReadWriteTrait> n) noexcept : s(st), id(v), nested(std::move(n)) {
+                ++s->constructed;
+            }
+
+            ~BoxNode() { ++s->destroyed; }
+
+            int get() const noexcept { return id; }
+
+            void set(int v) noexcept { id = v; }
+        };
+
+        auto *owner_raw = new BoxNode(&stats, 77, dyn::make_box<ReadWriteTrait, TrackedObject>(&stats, 88));
+        dyn::Box<ReadWriteTrait> head{std::unique_ptr<BoxNode>(owner_raw)};
+        DYN_CHECK_EQ(stats.live(), 2);
+        head = std::move(owner_raw->nested);
+        DYN_REQUIRE(head.has_value());
+        DYN_CHECK_EQ(stats.live(), 1);
+        DYN_CHECK_EQ(head->get(), 88);
+    }
+
+    // 2. SmallBox heap-fallback: sb_heap = std::move(nested_inside_sb_heap)
+    {
+        struct HeapSmallNode {
+            LifecycleStats *s;
+            int id;
+            dyn::SmallBox<ReadWriteTrait, 64> nested;
+
+            HeapSmallNode(LifecycleStats *st, int v, dyn::SmallBox<ReadWriteTrait, 64> n) noexcept : s(st), id(v), nested(std::move(n)) {
+                ++s->constructed;
+            }
+
+            HeapSmallNode(HeapSmallNode &&other) noexcept : s(other.s), id(other.id), nested(std::move(other.nested)) {
+                ++s->constructed;
+                ++s->moved;
+            }
+
+            ~HeapSmallNode() { ++s->destroyed; }
+
+            int get() const noexcept { return id; }
+
+            void set(int v) noexcept { id = v; }
+        };
+
+        auto *heap_owner = new HeapSmallNode(&stats, 11, dyn::make_small_box<ReadWriteTrait, TrackedObject, 64>(&stats, 22));
+        dyn::SmallBox<ReadWriteTrait, 64> sb_heap{std::unique_ptr<HeapSmallNode>(heap_owner)};
+        DYN_CHECK_FALSE(sb_heap.is_inline());
+        sb_heap = std::move(heap_owner->nested);
+        DYN_REQUIRE(sb_heap.has_value());
+        DYN_CHECK_TRUE(sb_heap.is_inline());
+        DYN_CHECK_EQ(sb_heap->get(), 22);
+    }
+
+    // 3. SmallBox inline: sb_inline = std::move(*nested_owned_by_inline_node)
+    {
+        using SelfSmallTrait = dyn::Trait<GetVal<int() const>, SetVal<void(int)>, NestedPtr<void *()>>;
+
+        struct InlineSmallNode {
+            LifecycleStats *s;
+            int id;
+            std::unique_ptr<dyn::SmallBox<SelfSmallTrait, 64>> nested;
+
+            InlineSmallNode(LifecycleStats *st, int v, std::unique_ptr<dyn::SmallBox<SelfSmallTrait, 64>> n) noexcept
+                : s(st), id(v), nested(std::move(n)) {
+                ++s->constructed;
+            }
+
+            InlineSmallNode(InlineSmallNode &&other) noexcept : s(other.s), id(other.id), nested(std::move(other.nested)) {
+                ++s->constructed;
+                ++s->moved;
+            }
+
+            ~InlineSmallNode() { ++s->destroyed; }
+
+            int get() const noexcept { return id; }
+
+            void set(int v) noexcept { id = v; }
+
+            void *nested_ptr() noexcept { return nested.get(); }
+        };
+
+        static_assert(dyn::SmallBox<SelfSmallTrait, 64>::kFitsInline<InlineSmallNode>);
+
+        auto inner = std::make_unique<dyn::SmallBox<SelfSmallTrait, 64>>(
+            dyn::make_small_box<SelfSmallTrait, InlineSmallNode, 64>(&stats, 44, nullptr));
+        auto sb_inline = dyn::make_small_box<SelfSmallTrait, InlineSmallNode, 64>(&stats, 33, std::move(inner));
+        DYN_REQUIRE(sb_inline.is_inline());
+        DYN_CHECK_EQ(stats.live(), 2);
+        auto *nested_box = static_cast<dyn::SmallBox<SelfSmallTrait, 64> *>(sb_inline->nested_ptr());
+        sb_inline = std::move(*nested_box);
+        DYN_REQUIRE(sb_inline.has_value());
+        DYN_CHECK_TRUE(sb_inline.is_inline());
+        DYN_CHECK_EQ(stats.live(), 1);
+        DYN_CHECK_EQ(sb_inline->get(), 44);
+    }
+
+    DYN_CHECK_EQ(stats.constructed, stats.destroyed);
+    DYN_CHECK_EQ(stats.live(), 0);
 }
 
 } // namespace
