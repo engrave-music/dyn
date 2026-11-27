@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-xclang-msvc-release
+            runner: windows-latest
+            config: release
+          - name: windows-xclang-msvc-asan
+            runner: windows-latest
+            config: asan
+          - name: linux-xclang-release
+            runner: ubuntu-latest
+            config: release
+          - name: linux-xclang-asan
+            runner: ubuntu-latest
+            config: asan
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bazelisk
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL -o /usr/local/bin/bazelisk \
+            https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+          chmod +x /usr/local/bin/bazelisk
+
+      - name: Restore Bazel repository cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel-repo
+          key: bazel-repo-${{ matrix.runner }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', '.bazelrc') }}
+          restore-keys: bazel-repo-${{ matrix.runner }}-
+
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export ASAN_OPTIONS="halt_on_error=1"
+          fi
+          bazelisk test --repository_cache="$HOME/.cache/bazel-repo" --config=${{ matrix.config }} //...

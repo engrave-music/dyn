@@ -1,0 +1,57 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["LICENSE"])
+
+TEST_COPTS = [
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Werror",
+]
+
+cc_library(
+    name = "dyn",
+    hdrs = [
+        "include/dyn/dyn.h",
+    ],
+    includes = ["include"],
+)
+
+cc_library(
+    name = "test_runner",
+    testonly = True,
+    hdrs = ["tests/test_runner.h"],
+    includes = ["tests"],
+    visibility = ["//visibility:private"],
+)
+
+cc_test(
+    name = "dyn_test",
+    size = "small",
+    srcs = ["tests/dyn_test.cpp"],
+    copts = TEST_COPTS,
+    deps = [
+        ":dyn",
+        ":test_runner",
+    ],
+)
+
+cc_test(
+    name = "dyn_test_noexcept",
+    size = "small",
+    srcs = ["tests/dyn_test.cpp"],
+    copts = TEST_COPTS + ["-fno-exceptions"],
+    deps = [
+        ":dyn",
+        ":test_runner",
+    ],
+)
+
+cc_binary(
+    name = "asm_probe",
+    srcs = ["tests/asm_probe.cpp"],
+    copts = TEST_COPTS,
+    deps = [":dyn"],
+)
