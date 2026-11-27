@@ -37,7 +37,6 @@ jobs:
     env:
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-      REPO_CACHE: ${{ runner.temp }}/bazel-repo
     steps:
       - uses: actions/checkout@v4
 
@@ -53,12 +52,14 @@ jobs:
       - name: Restore Bazel repository cache
         uses: actions/cache@v4
         with:
-          path: ${{ env.REPO_CACHE }}
+          path: ${{ runner.temp }}/bazel-repo
           key: bazel-repo-${{ matrix.runner }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', '.bazelrc') }}
           restore-keys: bazel-repo-${{ matrix.runner }}-
 
       - name: Run tests
         shell: bash
+        env:
+          REPO_CACHE: ${{ runner.temp }}/bazel-repo
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             export ASAN_OPTIONS="halt_on_error=1"
