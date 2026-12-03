@@ -1,5 +1,14 @@
 # dyn
 
+> [!IMPORTANT]
+> **Archived — superseded by [`engrave-music/loia`](https://github.com/engrave-music/loia) (`v0.11.0+`).**
+>
+> All functionality of `engrave-music/dyn` has been redesigned and absorbed into `loia` with zero C++ standard library dependencies and zero preprocessor macros:
+> - **Fat-pointer trait objects**: use [`<loia/dyn.h>`](https://github.com/engrave-music/loia/blob/main/include/loia/dyn.h) (`loia::DynRef<Trait>`, `loia::DynRef<const Trait>`, non-null deep-`const` `loia::Box<loia::Dyn<Trait>>`, and 16-byte niche-optimized `loia::Optional<...>` specializations).
+> - **Single-shot / inline-SBO owning callables**: use [`<loia/unique_fn.h>`](https://github.com/engrave-music/loia/blob/main/include/loia/unique_fn.h) (`loia::UniqueFn<R(Args...) && [noexcept], InlineBytes>`).
+>
+> This repository is archived for historical reference only and will not receive further updates.
+
 Lean, header-only C++23 fat-pointer trait objects inspired by Rust's `dyn Trait`.
 
 ## Highlights
